@@ -1,6 +1,6 @@
 {
   "name": "payload-cod-adapter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cash on Delivery payment adapter for PayloadCMS ecommerce plugin",
   "type": "module",
   "main": "./dist/index.js",
@@ -44,12 +44,14 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "@payloadcms/plugin-ecommerce": "^3.60.0",
-    "payload": "^3.0.0"
+    "@payloadcms/plugin-ecommerce": "^3.81.0",
+    "payload": "^3.81.0",
+    "payload-payment-shared": "^0.1.0"
   },
   "devDependencies": {
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
-    "vitest": "3.2.3"
+    "vitest": "3.2.7",
+    "payload-payment-shared": "^0.1.0"
   }
 }

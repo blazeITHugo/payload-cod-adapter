@@ -5,4 +5,4 @@
  */
 
 export { codAdapter } from './codAdapter'
-export type { CodAdapterArgs } from './codAdapter'
+export type { CodAdapterArgs, CodCurrency } from './codAdapter'

@@ -14,6 +14,11 @@ function createMockPayload() {
       error: vi.fn(),
       warn: vi.fn(),
     },
+    // withPaymentLock: no beginTransaction → initTransaction is a no-op, and
+    // the advisory lock runs on the pool (payload.db.drizzle) directly.
+    db: {
+      drizzle: { execute: vi.fn().mockResolvedValue(undefined) },
+    },
   }
 }
 
@@ -47,6 +52,8 @@ describe('codAdapter', () => {
   beforeEach(() => {
     adapter = codAdapter({ surchargeAmount: 200 })
     payload = createMockPayload()
+    // Default: no existing pending COD txn for the cart (idempotency miss)
+    payload.find.mockResolvedValue({ docs: [] })
   })
 
   describe('initiatePayment', () => {
@@ -180,6 +187,38 @@ describe('codAdapter', () => {
       expect(createCall.data.subtotal).toBe(2000)
       expect(createCall.data.grandTotal).toBe(2200)
     })
+
+    it('reuses existing pending COD transaction for the same cart (idempotency)', async () => {
+      const cart = makeCart({ id: 184 })
+      payload.find.mockResolvedValueOnce({ docs: [{ id: 7 }] })
+
+      const result = await adapter.initiatePayment({
+        data: {
+          currency: 'RSD',
+          customerEmail: 'test@example.com',
+          cart,
+        },
+        req: createMockReq(payload),
+        transactionsSlug: 'transactions',
+      } as never)
+
+      expect(payload.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          collection: 'transactions',
+          where: expect.objectContaining({
+            and: expect.arrayContaining([
+              { paymentMethod: { equals: 'cod' } },
+              { status: { equals: 'pending' } },
+              { cart: { equals: 184 } },
+              { order: { exists: false } },
+            ]),
+          }),
+        }),
+      )
+      expect(payload.create).not.toHaveBeenCalled()
+      expect(result.transactionID).toBe(7)
+      expect(result.message).toBe('COD payment already initiated')
+    })
   })
 
   describe('confirmOrder', () => {
@@ -201,7 +240,10 @@ describe('codAdapter', () => {
     }
 
     it('creates order from transaction', async () => {
-      payload.find.mockResolvedValueOnce({ docs: [mockTransaction] })
+      // Transaction stored a customer during initiatePayment — order
+      // should inherit it (no fallback to req.user anymore).
+      const tx = { ...mockTransaction, customer: 5 }
+      payload.find.mockResolvedValue({ docs: [tx] })
       payload.create.mockResolvedValueOnce({ id: 100 })
       payload.update.mockResolvedValue({})
 
@@ -213,12 +255,17 @@ describe('codAdapter', () => {
         cartsSlug: 'carts',
       } as never)
 
-      // Verify find was called to look up transaction
-      expect(payload.find).toHaveBeenCalledWith({
-        collection: 'transactions',
-        where: { id: { equals: 42 } },
-        depth: 2,
-      })
+      // Verify find was called to look up transaction (now with
+      // overrideAccess since COD confirm runs without a user session
+      // for guest checkouts).
+      expect(payload.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          collection: 'transactions',
+          where: { id: { equals: 42 } },
+          depth: 2,
+          overrideAccess: true,
+        }),
+      )
 
       // Verify order was created
       expect(payload.create).toHaveBeenCalledOnce()
@@ -237,12 +284,12 @@ describe('codAdapter', () => {
       expect(orderCall.data.items[0].product).toBe(10)
       expect(orderCall.data.items[0].quantity).toBe(2)
 
-      // Cart marked as purchased
+      // Cart marked as purchased AND detached from the customer in one update
       expect(payload.update).toHaveBeenCalledWith(
         expect.objectContaining({
           id: 1,
           collection: 'carts',
-          data: { purchasedAt: expect.any(String) },
+          data: { purchasedAt: expect.any(String), customer: null },
         }),
       )
 
@@ -323,6 +370,45 @@ describe('codAdapter', () => {
       ).rejects.toThrow('Transaction ID is required for COD confirmation')
     })
 
+    it('allows guest confirmOrder (no req.user) — transaction id is the auth token', async () => {
+      const guestTx = { ...mockTransaction, customer: undefined }
+      payload.find.mockResolvedValue({ docs: [guestTx] })
+      payload.create.mockResolvedValueOnce({ id: 300 })
+      payload.update.mockResolvedValue({})
+
+      const result = await adapter.confirmOrder({
+        data: { transactionId: 42 },
+        ordersSlug: 'orders',
+        req: createMockReq(payload, undefined), // guest — no user
+        transactionsSlug: 'transactions',
+        cartsSlug: 'carts',
+      } as never)
+
+      expect(result.orderID).toBe(300)
+      // Order customer stays undefined — never falls back to req.user.
+      const orderCall = payload.create.mock.calls[0][0]
+      expect(orderCall.data.customer).toBeUndefined()
+    })
+
+    it('never falls back to req.user.id when transaction has no customer (prevents cross-user attribution)', async () => {
+      const guestTx = { ...mockTransaction, customer: undefined }
+      payload.find.mockResolvedValue({ docs: [guestTx] })
+      payload.create.mockResolvedValueOnce({ id: 301 })
+      payload.update.mockResolvedValue({})
+
+      await adapter.confirmOrder({
+        data: { transactionId: 42 },
+        ordersSlug: 'orders',
+        // Different-user session (shared computer / stale cookie).
+        req: createMockReq(payload, { id: 999 }),
+        transactionsSlug: 'transactions',
+        cartsSlug: 'carts',
+      } as never)
+
+      const orderCall = payload.create.mock.calls[0][0]
+      expect(orderCall.data.customer).toBeUndefined()
+    })
+
     it('copies pricing fields from transaction to order', async () => {
       const transactionWithPricing = {
         ...mockTransaction,
@@ -336,7 +422,7 @@ describe('codAdapter', () => {
         invoiceType: 'b2c_invoice',
         taxNumber: '12345',
       }
-      payload.find.mockResolvedValueOnce({ docs: [transactionWithPricing] })
+      payload.find.mockResolvedValue({ docs: [transactionWithPricing] })
       payload.create.mockResolvedValueOnce({ id: 200 })
       payload.update.mockResolvedValue({})
 
